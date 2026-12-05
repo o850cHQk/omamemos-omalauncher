@@ -1,0 +1,628 @@
+app "omamemos" {
+  // omamemos: your Memos instance (notes.tcmeta.net) as an app in the drawer. Every note is fetched
+  // over Android's own HTTP, so Linux isn't needed, and a copy of all of them is kept on the phone (a
+  // `persist` state, the launcher's own storage) so the list opens at once and reads offline.
+  // An access token from memos' settings › access tokens is kept as a `secret` (encrypted on the
+  // phone, never in this file): type it in on the first run. It goes only into the headers of the
+  // requests below, all to the one server written out here.
+  //
+  // Working without a connection: nothing is sent straight from a button. Every change — a note
+  // written, an edit, a pin, a visibility, archiving, deleting, a comment — goes onto a queue kept
+  // on the phone (`outbox`) and shows at once as if it were done. One change at a time leaves that
+  // queue for memos, oldest first, whenever there's a connection (tried every few seconds, and
+  // again shortly after a failure). What memos doesn't know yet is marked "not synced". The queue,
+  // the notes written here and the changes waiting to go out all survive closing the app; an owl
+  // app only runs while it's open, so a queue left overnight goes out the next time it's opened
+  // with a connection.
+  meta { description: "omamemos — your Memos notes: list, search, write, edit, tag, pin, archive, comment — synced, and kept working (and writing) offline"; version: "1.2"; license: "MIT"; category: "productivity"; owl: 24 }
+  title: view == "settings" ? "settings" : view == "read" ? "note" : view == "edit" ? "edit note" : view == "new" ? "new note" : "omamemos"
+  back: view != "list"
+  onBack: {
+    if view == "settings" || view == "new" { view = "list" }
+    else if view == "edit" { view = from }
+    else { view = "list" }
+  }
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <rect width="256" height="256" rx="56" fill="#1A1B26"/>
+    <g transform="rotate(7 150 118)">
+      <rect x="92" y="40" width="118" height="156" rx="16" fill="#3B4370"/>
+    </g>
+    <rect x="50" y="64" width="134" height="152" rx="18" fill="#E8EBF7"/>
+    <rect x="74" y="98" width="86" height="13" rx="6" fill="#8F9CC9"/>
+    <rect x="74" y="124" width="86" height="13" rx="6" fill="#8F9CC9"/>
+    <rect x="74" y="150" width="56" height="13" rx="6" fill="#8F9CC9"/>
+    <path d="M138 64h30v48l-15-13-15 13z" fill="currentColor"/>
+  </svg>"""
+
+  // No shell commands: every request goes out over Android's own HTTP, so nothing is needed
+  // beyond the launcher — no Linux, no packages.
+  requires { pacman: [] }
+
+  // ---- the account and the copy of the notes on this phone
+  state token = null secret        // an access token, typed in once
+  state uid = "" persist           // the user's resource name ("users/1"), once /auth/me answers
+  state mirror = {} persist        // every note as last fetched: read offline, and at once at start
+  state lastSync = 0 persist       // when that copy was last refreshed (Unix seconds)
+
+  // ---- what hasn't reached memos yet
+  state outbox = [] persist        // the changes waiting, oldest first: create | patch | delete | comment
+  state opSeq = 0 persist          // every change, and every note written here, gets its own number
+  state mine = []                  // notes memos made here, until the next fetch lists them
+  state busy = false               // a change is on its way to memos right now
+  state sending = 0                // the change in flight
+  state answer = 0                 // how it went: {ok, code, out, err}
+  state retryAt = 0                // when to try again, after a failure
+  state sentAt = 0                 // when the change in flight went out
+  state trouble = ""               // the last change memos refused, and what it said
+
+  // ---- where the app is
+  state view = "list"              // list | read | edit | new | settings
+  state from = "read"              // where Back goes from the editor
+  state openName = ""              // the note being read, "memos/abc" or "local:3"
+  state q = ""                     // the search box
+  state tag = ""                   // the tag being browsed, without its '#'
+  state showArch = false           // showing the archive instead of the notes
+  state draft = ""                 // what the editor holds
+  state draftVis = "PRIVATE"       // the visibility it saves with
+  state delArmed = false           // [delete] tapped once, waiting for the tap that does it
+
+  // ---- what's waiting, read off the queue itself
+  let oMakes = outbox.filter(o => o.kind == "create")
+  let oPatches = outbox.filter(o => o.kind == "patch")
+  let oDeletes = outbox.filter(o => o.kind == "delete")
+  let oComments = outbox.filter(o => o.kind == "comment")
+  let goneNames = oDeletes.map(o => o.name ?? "")
+  let goneLocals = oDeletes.filter(o => o.local != null).map(o => o.local)
+  let waiting = len(outbox)
+  // Notes written here that memos doesn't have yet: on the list at once, marked "not synced".
+  let localNotes = oMakes.filter(o => !contains(goneLocals, o.local)).map(o => {name: "local:" + o.local, local: o.local, content: o.fields.content, snippet: o.fields.content, visibility: o.fields.visibility, pinned: o.fields.pinned, state: o.fields.state, tags: [], commentCount: len(oComments.filter(c => c.local == o.local)), at: o.at})
+
+  // The fetch: only this user's top-level notes (not the comments, which are memos too), newest
+  // first with the pinned above them. pageSize 1000 is the most the API takes in one request; a
+  // personal instance fits well inside it, and the copy on the phone keeps whatever came.
+  let order = "pinned desc, create_time desc"
+  let flt = uid == "" ? "parent == null" : 'creator == "' + uid + '" && parent == null'
+  let openId = replace(openName, "memos/", "")
+  let openLocal = startsWith(openName, "local:")
+  let localKey = replace(openName, "local:", "")
+
+  source now = clock every 1s
+  source modes = android.modes
+  source me = http(token == null ? null : "https://notes.tcmeta.net/api/auth/me", {Authorization: "Bearer ${token}"}) json status
+  source active = http(token == null ? null : "https://notes.tcmeta.net/api/memos?pageSize=1000&orderBy=${enc(order)}&filter=${enc(flt)}", {Authorization: "Bearer ${token}"}) json status
+  source arch = http(token == null ? null : "https://notes.tcmeta.net/api/memos?pageSize=500&state=ARCHIVED&orderBy=${enc(order)}&filter=${enc(flt)}", {Authorization: "Bearer ${token}"}) json status
+  source note = http(token == null || openName == "" || openLocal ? null : "https://notes.tcmeta.net/api/memos/${enc(openId)}", {Authorization: "Bearer ${token}"}) json status
+  source cmts = http(token == null || openName == "" || openLocal ? null : "https://notes.tcmeta.net/api/memos?pageSize=100&filter=${enc('parent == "' + openName + '"')}", {Authorization: "Bearer ${token}"}) json status
+
+  // What's on screen: what the fetch got, and where it hasn't (offline, or before it answers) the
+  // copy kept on the phone — every note with the change waiting for it already applied, so a pin or
+  // an edit made offline reads as done. A note deleted here is left out until memos agrees.
+  let fetched0 = active != null && active.out != null ? active.out.memos : null
+  let fetchedArch = arch != null && arch.out != null ? arch.out.memos : null
+  let serverNow = (fetched0 ?? (mirror.memos ?? [])).filter(m => (uid == "" || m.creator == uid) && !contains(goneNames, m.name)).map(m => merge(m, (oPatches.find(o => o.name == m.name) ?? {fields: {}}).fields))
+  let serverWas = (fetchedArch ?? (mirror.archived ?? [])).filter(m => (uid == "" || m.creator == uid) && !contains(goneNames, m.name)).map(m => merge(m, (oPatches.find(o => o.name == m.name) ?? {fields: {}}).fields))
+  // a note memos made here, until the fetch that lists it (the fetch's own copy takes over then)
+  let here = mine.filter(m => !contains(goneNames, m.name) && serverNow.find(x => x.name == m.name) == null && serverWas.find(x => x.name == m.name) == null).map(m => merge(m, (oPatches.find(o => o.name == m.name) ?? {fields: {}}).fields))
+  let memos = localNotes.filter(n => (n.state ?? "NORMAL") != "ARCHIVED") + here.filter(m => (m.state ?? "NORMAL") != "ARCHIVED") + serverNow.filter(m => (m.state ?? "NORMAL") != "ARCHIVED")
+  let archMemos = localNotes.filter(n => (n.state ?? "") == "ARCHIVED") + here.filter(m => (m.state ?? "") == "ARCHIVED") + serverWas + serverNow.filter(m => (m.state ?? "") == "ARCHIVED")
+  let items = showArch ? archMemos : memos
+  let offline = (modes != null && modes.airplane == true) || (active != null && !active.ok)
+  // Nothing is pushed while the phone is in airplane mode, while memos isn't answering, or before
+  // the token is in: the changes wait rather than fail.
+  let canSend = token != null && !(modes != null && modes.airplane == true) && (active == null || active.ok == true)
+
+  let term = lower(trim(q))
+  let byTag = tag == "" ? items : items.filter(m => contains(m.tags ?? [], tag))
+  let found = term == "" ? byTag : byTag.filter(m => contains(lower(m.content ?? ""), term) || contains(lower(join(m.tags ?? [], " ")), term))
+  let shown = found.sortBy(m => (m.pinned ? 0 : 1000000000) - (parseTime(m.createTime) ?? (m.at ?? 0)))
+  let tags = unique(flatten(items.map(m => m.tags ?? []))).sort().take(40)
+  let freshNote = note != null && note.out != null && note.out.name == openName ? merge(note.out, (oPatches.find(o => o.name == openName) ?? {fields: {}}).fields) : null
+  let openMemo = freshNote ?? memos.find(m => m.name == openName) ?? archMemos.find(m => m.name == openName)
+  let openVis = openMemo == null ? "PRIVATE" : (openMemo.visibility ?? "PRIVATE")
+  let nextVis = openVis == "PRIVATE" ? "PROTECTED" : openVis == "PROTECTED" ? "PUBLIC" : "PRIVATE"
+  let serverComments = (cmts == null || cmts.out == null ? [] : cmts.out.memos).filter(c => c.parent == openName)
+  let pendingComments = oComments.filter(o => (o.local != null ? "local:" + o.local : o.name) == openName).map(o => {name: "local:c" + o.id, parent: openName, content: o.fields.content, snippet: o.fields.content, createTime: null, at: o.at, waiting: true})
+  let comments = serverComments + pendingComments
+
+
+  // The account's resource name, for the filter above. First value too, so the filter is right from
+  // the first fetch on.
+  on me first {
+    if value != null && value.ok && value.out != null { uid = value.out.user.name ?? "" }
+  }
+  // Save what was fetched as the copy on this phone, from the first fetch on.
+  on active first {
+    if value != null && value.ok && value.out != null {
+      mirror = merge(mirror, {memos: (value.out.memos ?? []).filter(m => uid == "" || m.creator == uid)})
+      lastSync = now
+    }
+  }
+  on arch first {
+    if value != null && value.ok && value.out != null {
+      mirror = merge(mirror, {archived: (value.out.memos ?? []).filter(m => uid == "" || m.creator == uid)})
+    }
+  }
+  // A connection that comes back: try the queue at once rather than after the wait.
+  when active.ok { retryAt = 0 }
+
+  // The queue, one change at a time, oldest first, while the app is open: the clock ticks, and the
+  // change at the head goes. A change whose note memos doesn't know the name of yet (a comment on a
+  // note still in the queue) waits its turn.
+  on now {
+    // A send whose answer never came back (a lost one, or an engine that saw the same value twice)
+    // must not wedge the queue: after a while, let the change go again.
+    if busy && now - sentAt > 45 { busy = false; retryAt = now + 30 }
+    if canSend && !busy && waiting > 0 && now >= retryAt {
+      let op = outbox[0]
+      if op != null && op.id != null {
+        // Cleared first, so the answer always reads as a change and its handler always runs.
+        answer = 0
+        sentAt = now
+        if op.kind == "create" {
+          busy = true
+          sending = op
+          answer = post("https://notes.tcmeta.net/api/memos", {content: op.fields.content, visibility: op.fields.visibility}, {Authorization: "Bearer ${token}"})
+        } else {
+          let target = op.name ?? ""
+          if target == "" {
+            // Its note was refused before this change could be made: drop it rather than retry.
+            outbox = outbox.filter(o => o.id != op.id)
+            trouble = "a change lost the note it was meant for — it was dropped"
+          } else {
+            busy = true
+            sending = op
+            if op.kind == "delete" {
+              answer = post("https://notes.tcmeta.net/api/memos/${enc(replace(target, "memos/", ""))}", null, {Authorization: "Bearer ${token}"}, method: "DELETE")
+            } else if op.kind == "comment" {
+              answer = post("https://notes.tcmeta.net/api/memos", {content: op.fields.content, parent: target, visibility: "PRIVATE"}, {Authorization: "Bearer ${token}"})
+            } else {
+              let mask = join((op.fields.content != null ? ["content"] : []) + (op.fields.pinned != null ? ["pinned"] : []) + (op.fields.visibility != null ? ["visibility"] : []) + (op.fields.state != null ? ["state"] : []), ",")
+              answer = post("https://notes.tcmeta.net/api/memos/${enc(replace(target, "memos/", ""))}?updateMask=${enc(mask)}", op.fields, {Authorization: "Bearer ${token}"}, method: "PATCH")
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // What became of it. A change memos took leaves the queue; one it refused (the note is gone, the
+  // token can't write it) is dropped with a word about it rather than jamming everything behind it;
+  // a connection that failed leaves it in place, and it goes again shortly.
+  on answer {
+    if value != null && value.code != null {
+      let op = sending
+      busy = false
+      // A delete memos answers 404 for is done as far as this phone is concerned.
+      let gone = value.code == 404 && op != null && op.id != null && op.kind == "delete"
+      if value.ok || gone {
+        if op != null && op.id != null {
+          if op.kind == "create" {
+            let made = value.out
+            let newName = made == null ? "" : (made.name ?? "")
+            if made != null && newName != "" {
+              mine = [made] + mine.take(50)
+              // whatever was waiting on this note now knows its name
+              outbox = outbox.map(o => o.local == op.local ? merge(o, {name: newName, local: null}) : o)
+              // a pin or an archive asked for before it existed goes out as its own change
+              if op.fields.pinned || (op.fields.state ?? "") == "ARCHIVED" {
+                opSeq = opSeq + 1
+                outbox = outbox + [{kind: "patch", id: opSeq, name: newName, local: null, at: now, fields: merge({content: op.fields.content}, op.fields.pinned ? {pinned: true} : {}, (op.fields.state ?? "") == "ARCHIVED" ? {state: "ARCHIVED"} : {})}]
+              }
+            }
+          }
+          // A delete that memos took: the note is gone there, so it must not come back from the
+          // copy kept here or the phone's mirror while the next fetch catches up.
+          if op.kind == "delete" {
+            mine = mine.filter(m => m.name != op.name)
+            mirror = merge(mirror, {memos: (mirror.memos ?? []).filter(x => x.name != op.name), archived: (mirror.archived ?? []).filter(x => x.name != op.name)})
+          }
+          // The note as it is now: one changed while it was on its way goes out again as an update,
+          // rather than being lost with the change that carried it.
+          let still = outbox.find(o => o.id == op.id)
+          if still != null && toJson(still.fields) != toJson(op.fields) {
+            outbox = outbox.map(o => o.id == op.id ? merge(o, {kind: "patch"}) : o)
+          } else {
+            outbox = outbox.filter(o => o.id != op.id)
+          }
+        }
+        trouble = ""
+        retryAt = 0
+      } else if value.code == -1 || value.code >= 500 {
+        retryAt = now + 15
+      } else {
+        if op != null && op.id != null {
+          outbox = outbox.filter(o => o.id != op.id && (op.kind != "create" || o.local != op.local))
+        }
+        trouble = "memos wouldn't take a change (${value.code}) — it was dropped"
+        retryAt = 0
+      }
+    }
+  }
+
+  Box {
+    Column {
+      // The editor's own bar runs to the screen's edges, so there the padding goes on each part.
+      padding: view == "edit" || view == "new" ? [0, 0] : [12, 0]
+      gap: 10
+
+      // ---- first run: the token
+      if token == null {
+        Text { text: "notes.tcmeta.net"; style: title }
+        Text { text: "Make an access token in Memos: settings › access tokens › create. It's kept encrypted on this phone, not in this file, and every note is copied here to read offline."; style: muted }
+        Input { placeholder: "access token"; password: true; focus: true; onSubmit: token = trim(value) }
+        Text { text: "The token asks memos for your notes; nothing else on the phone sees it."; style: muted }
+      }
+
+      // ---- one note, with its actions and its comments
+      else if view == "read" {
+        if openMemo == null {
+          Text { text: "this note isn't in the list any more"; style: muted }
+          Text { text: "[back]"; color: accent; onTap: view = "list" }
+        } else {
+          Column {
+            gap: 10
+            weight: 1
+            Row {
+              gap: 8
+              align: center
+              Text { text: fmtTime(parseTime(openMemo.createTime ?? "") ?? (openMemo.at ?? now), "EEE d MMM yyyy · HH:mm"); style: muted; weight: 1 }
+              Text { visible: openMemo.local != null || len(oPatches.filter(o => o.name == openName)) > 0; text: "not synced"; style: small; color: yellow }
+              Text { visible: openMemo.pinned; text: "pinned"; style: small; color: accent }
+            }
+            Row {
+              visible: len(openMemo.tags ?? []) > 0
+              scroll: true
+              gap: 8
+              fill: width
+              for t in openMemo.tags ?? [] {
+                Text { text: "#" + t; style: small; color: accent; onTap: { tag = t; showArch = false; view = "list" } }
+              }
+            }
+            Column {
+              scroll: true
+              weight: 1
+              fill: width
+              gap: 14
+              Text { text: openMemo.content ?? "" }
+              Flow {
+                gap: 16
+                fill: width
+                Text {
+                  text: openMemo.pinned ? "[unpin]" : "[pin]"
+                  color: accent
+                  onTap: {
+                    if openLocal {
+                      outbox = outbox.map(o => o.kind == "create" && o.local == localKey ? merge(o, {fields: merge(o.fields, {pinned: !(openMemo.pinned ?? false)})}) : o)
+                    } else {
+                      let old = outbox.find(o => o.kind == "patch" && o.name == openName)
+                      opSeq = opSeq + 1
+                      outbox = outbox.filter(o => !(o.kind == "patch" && o.name == openName)) + [merge(old ?? {kind: "patch", name: openName, local: null, id: 0}, {id: opSeq, at: now, fields: merge(old == null ? {} : old.fields, {content: openMemo.content ?? "", pinned: !(openMemo.pinned ?? false)})})]
+                    }
+                  }
+                }
+                Text {
+                  text: "[edit]"
+                  color: accent
+                  onTap: { draft = openMemo.content ?? ""; draftVis = openVis; from = "read"; view = "edit" }
+                }
+                Text {
+                  text: "[${lower(openVis)}]"
+                  color: muted
+                  onTap: {
+                    if openLocal {
+                      outbox = outbox.map(o => o.kind == "create" && o.local == localKey ? merge(o, {fields: merge(o.fields, {visibility: nextVis})}) : o)
+                    } else {
+                      let old = outbox.find(o => o.kind == "patch" && o.name == openName)
+                      opSeq = opSeq + 1
+                      outbox = outbox.filter(o => !(o.kind == "patch" && o.name == openName)) + [merge(old ?? {kind: "patch", name: openName, local: null, id: 0}, {id: opSeq, at: now, fields: merge(old == null ? {} : old.fields, {content: openMemo.content ?? "", visibility: nextVis})})]
+                    }
+                  }
+                }
+                Text {
+                  text: (openMemo.state ?? "") == "ARCHIVED" ? "[unarchive]" : "[archive]"
+                  color: muted
+                  onTap: {
+                    let wasArchived = (openMemo.state ?? "") == "ARCHIVED"
+                    if openLocal {
+                      outbox = outbox.map(o => o.kind == "create" && o.local == localKey ? merge(o, {fields: merge(o.fields, {state: wasArchived ? "NORMAL" : "ARCHIVED"})}) : o)
+                    } else {
+                      let old = outbox.find(o => o.kind == "patch" && o.name == openName)
+                      opSeq = opSeq + 1
+                      outbox = outbox.filter(o => !(o.kind == "patch" && o.name == openName)) + [merge(old ?? {kind: "patch", name: openName, local: null, id: 0}, {id: opSeq, at: now, fields: merge(old == null ? {} : old.fields, {content: openMemo.content ?? "", state: wasArchived ? "NORMAL" : "ARCHIVED"})})]
+                    }
+                  }
+                }
+                Text { text: "[copy]"; color: muted; onTap: copy(openMemo.content ?? "") }
+                Text { visible: !openLocal; text: "[open in memos]"; color: muted; onTap: url("https://notes.tcmeta.net/m/" + openId) }
+                Text {
+                  text: delArmed ? "[really delete?]" : "[delete]"
+                  color: red
+                  onTap: {
+                    if delArmed {
+                      if openLocal {
+                        outbox = outbox.filter(o => !(o.kind == "create" && o.local == localKey) && o.local != localKey)
+                      } else {
+                        opSeq = opSeq + 1
+                        outbox = outbox.filter(o => !(o.kind == "patch" && o.name == openName)) + [{kind: "delete", id: opSeq, name: openName, local: null, at: now, fields: {}}]
+                        mine = mine.filter(x => x.name != openName)
+                        mirror = merge(mirror, {memos: (mirror.memos ?? []).filter(x => x.name != openName), archived: (mirror.archived ?? []).filter(x => x.name != openName)})
+                      }
+                      delArmed = false
+                      openName = ""
+                      view = "list"
+                    } else {
+                      delArmed = true
+                    }
+                  }
+                }
+              }
+              if trouble != "" { Text { text: trouble; color: red; style: small } }
+              // Comments are memos too, with this note as their parent.
+              Text { text: len(comments) == 0 ? "no comments yet" : len(comments) == 1 ? "1 comment" : "${len(comments)} comments"; style: label }
+              for c in comments key c.name {
+                Column {
+                  gap: 2
+                  Row {
+                    gap: 8
+                    align: center
+                    Text { text: fmtAgo(min(c.at ?? (parseTime(c.createTime) ?? now), now), now); style: muted; weight: 1 }
+                    Text { visible: c.waiting == true; text: "not synced"; style: small; color: yellow }
+                  }
+                  Text { text: c.snippet ?? c.content ?? "" }
+                }
+              }
+              Input {
+                placeholder: "add a comment…"
+                clear: true
+                onSubmit: {
+                  opSeq = opSeq + 1
+                  outbox = outbox + [{kind: "comment", id: opSeq, name: openLocal ? null : openName, local: openLocal ? localKey : null, at: now, fields: {content: value}}]
+                }
+              }
+              Spacer { height: 28 }
+            }
+          }
+        }
+      }
+
+      // ---- writing a note, or editing one
+      else if view == "edit" || view == "new" {
+        Column {
+          gap: 10
+          weight: 1
+          Input {
+            text: draft
+            placeholder: "write in markdown — #tags become tags"
+            lines: 14
+            focus: true
+            weight: 1
+            padding: [12, 0]
+            onChange: draft = value
+          }
+          if trouble != "" { Text { text: trouble; color: red; style: small; padding: [12, 0] } }
+          Text { text: "A change goes on a queue on this phone first; memos gets it as soon as there's a connection, and it reads as done in the meantime."; style: muted; padding: [12, 0] }
+          // The bar at the foot of the screen: what the note's visibility is, and save or cancel.
+          Box {
+            fill: width
+            // A tint of the theme's own text colour, so the bar reads as one in a light theme too.
+            background: alpha(foreground, 0.08)
+            padding: [12, 10]
+            Column {
+              gap: 10
+              Flow {
+                gap: 8
+                fill: width
+                for v in ["PRIVATE", "PROTECTED", "PUBLIC"] {
+                  Text {
+                    text: "[" + lower(v) + "]"
+                    color: draftVis == v ? accent : muted
+                    background: draftVis == v ? surface : transparent
+                    radius: 18 * corners
+                    padding: [14, 8]
+                    onTap: { haptic("light"); draftVis = v }
+                  }
+                }
+              }
+              Row {
+                gap: 10
+                align: center
+                Text {
+                  text: "[save]"
+                  color: accent
+                  background: background
+                  radius: 18 * corners
+                  padding: [16, 10]
+                  onTap: {
+                if trim(draft) != "" {
+                  if view == "new" {
+                    opSeq = opSeq + 1
+                    outbox = outbox + [{kind: "create", id: opSeq, local: "l" + opSeq, name: null, at: now, fields: {content: draft, visibility: draftVis, pinned: false, state: "NORMAL"}}]
+                    draft = ""
+                    draftVis = "PRIVATE"
+                    view = "list"
+                  } else if openLocal {
+                    outbox = outbox.map(o => o.kind == "create" && o.local == localKey ? merge(o, {fields: merge(o.fields, {content: draft, visibility: draftVis})}) : o)
+                    view = "read"
+                  } else {
+                    let old = outbox.find(o => o.kind == "patch" && o.name == openName)
+                    opSeq = opSeq + 1
+                    outbox = outbox.filter(o => !(o.kind == "patch" && o.name == openName)) + [merge(old ?? {kind: "patch", name: openName, local: null, id: 0}, {id: opSeq, at: now, fields: merge(old == null ? {} : old.fields, {content: draft, visibility: draftVis})})]
+                    view = "read"
+                  }
+                }
+              }
+            }
+            Text {
+              text: "[cancel]"
+              color: muted
+              background: background
+              radius: 18 * corners
+              padding: [16, 10]
+              onTap: { view = view == "new" ? "list" : from }
+            }
+                Spacer { weight: 1 }
+              }
+            }
+          }
+        }
+      }
+
+      // ---- the account, what's waiting, the copy on this phone, signing out
+      else if view == "settings" {
+        Column {
+          gap: 12
+          weight: 1
+          Text { text: me != null && me.ok && me.out != null ? "signed in as " + (me.out.user.displayName ?? me.out.user.username ?? uid) : "signed in"; style: title }
+          Text { text: "notes.tcmeta.net"; style: muted; onTap: url("https://notes.tcmeta.net") }
+          Text { text: "${len(memos) + len(archMemos)} " + (len(memos) + len(archMemos) == 1 ? "note" : "notes") + " on this phone" + (lastSync == 0 ? "" : " · fetched ${fmtAgo(lastSync, now)}"); style: muted }
+          Text { text: "${len(archMemos)} archived"; style: muted }
+          if waiting > 0 { Text { text: "${waiting} " + (waiting == 1 ? "change" : "changes") + " waiting for memos" + (offline ? " — no connection" : ""); color: yellow } }
+          if trouble != "" { Text { text: trouble; color: red; style: small } }
+          if offline { Text { text: "no connection: this is the copy from ${lastSync == 0 ? "…" : fmtAgo(lastSync, now)}, and anything written now waits on the queue"; style: muted } }
+          Text { visible: waiting > 0; text: "[send waiting changes]"; color: accent; onTap: { retryAt = 0; trouble = ""; refresh() } }
+          Text { text: "[fetch again]"; color: accent; onTap: refresh() }
+          Text { text: "[write a note]"; color: accent; onTap: { draft = ""; draftVis = "PRIVATE"; view = "new" } }
+          Text { visible: waiting == 0; text: "[sign out]"; color: red; onTap: { token = null; uid = ""; mirror = {}; lastSync = 0; mine = []; view = "list" } }
+          Text { visible: waiting > 0; text: "Signing out waits until what's on the queue has gone."; style: muted }
+          Text { text: "The token is kept encrypted on this phone, and the copy of your notes is what lets it be read (and written) offline."; style: muted }
+        }
+      }
+
+      // ---- the list
+      else {
+        Column {
+          gap: 10
+          weight: 1
+          Row {
+            gap: 8
+            align: center
+            Input {
+              text: q
+              placeholder: "search notes…"
+              underline: false
+              background: alpha(surface, 0.6)
+              radius: 12 * corners
+              weight: 1
+              onChange: q = value
+            }
+            Text { text: "[settings]"; color: muted; style: small; onTap: view = "settings" }
+          }
+          if token != null && me != null && me.code == 401 {
+            Row {
+              gap: 8
+              Text { text: "memos didn't take that token"; color: red; weight: 1 }
+              Text { text: "[another]"; color: accent; onTap: token = null }
+            }
+          }
+          Row {
+            gap: 8
+            align: center
+            fill: width
+            Text {
+              text: showArch ? "notes" : "archived"
+              color: muted
+              background: surface
+              radius: 18 * corners
+              padding: [12, 6]
+              onTap: { haptic("light"); showArch = !showArch; tag = "" }
+            }
+            // The tags on one line, sliding sideways to reach the rest.
+            Row {
+              scroll: true
+              gap: 8
+              weight: 1
+              for t in tags {
+                Text {
+                  text: "#" + t
+                  color: tag == t ? accent : muted
+                  background: tag == t ? surface : transparent
+                  radius: 18 * corners
+                  padding: [12, 6]
+                  onTap: { haptic("light"); tag = tag == t ? "" : t }
+                }
+              }
+            }
+          }
+          Row {
+            gap: 8
+            align: center
+            Text { text: "${len(shown)} " + (showArch ? "archived" : len(shown) == 1 ? "note" : "notes") + (offline ? " · offline copy" : ""); style: muted; weight: 1 }
+            Text { visible: tag != ""; text: "clear #${tag}"; color: accent; style: small; onTap: tag = "" }
+          }
+          // What's still to go out, and anything memos refused.
+          if waiting > 0 {
+            Row {
+              gap: 8
+              align: center
+              Text { text: "${waiting} " + (waiting == 1 ? "change" : "changes") + (offline ? " waiting for a connection" : " going to memos…"); color: yellow; weight: 1 }
+              Text { visible: offline; text: "[send now]"; color: accent; style: small; onTap: { retryAt = 0; refresh() } }
+            }
+          }
+          if trouble != "" { Text { text: trouble; color: red; style: small } }
+          if len(shown) == 0 {
+            Text {
+              text: term != "" ? "nothing matches \"${trim(q)}\"" : showArch ? "nothing archived" : "no notes yet — write one with [+]"
+              style: muted
+              padding: [4, 12, 4, 12]
+            }
+          }
+          Column {
+            lazy: true
+            weight: 1
+            fill: width
+            gap: 8
+            onPull: refresh()
+            for m in shown key m.name {
+              Box {
+                fill: width
+                padding: 12
+                radius: 12 * corners
+                background: alpha(surface, 0.5)
+                border: 1
+                borderColor: alpha(border, 0.5)
+                onTap: { haptic("light"); openName = m.name; delArmed = false; view = "read" }
+                Column {
+                  gap: 6
+                  let waitingHere = m.local != null || len(oPatches.filter(o => o.name == m.name)) > 0
+                  Text { text: m.snippet ?? m.content ?? ""; maxLines: 5 }
+                  Flow {
+                    visible: len(m.tags ?? []) > 0
+                    gap: 8
+                    fill: width
+                    for t in m.tags ?? [] { Text { text: "#" + t; style: small; color: accent } }
+                  }
+                  Row {
+                    gap: 10
+                    align: center
+                    Text { text: fmtAgo(min(m.at ?? (parseTime(m.createTime) ?? now), now), now); style: muted; weight: 1 }
+                    Text { visible: waitingHere; text: "not synced"; style: small; color: yellow }
+                    if m.pinned { Text { text: "pinned"; style: small; color: accent } }
+                    if (m.visibility ?? "") == "PUBLIC" { Text { text: "public"; style: small; color: muted } }
+                    if (m.commentCount ?? 0) > 0 { Text { text: (m.commentCount == 1 ? "1 comment" : "${m.commentCount} comments"); style: small; color: muted } }
+                  }
+                }
+              }
+            }
+            Spacer { height: 84 }
+          }
+        }
+      }
+    }
+
+    // The one button that's always at hand: a new note.
+    Box {
+      visible: token != null && view == "list"
+      fill: true
+      align: bottomEnd
+      padding: [0, 0, 16, 24]
+      Box {
+        size: 58
+        radius: 29 * corners
+        background: accent
+        align: center
+        onTap: { haptic("light"); draft = ""; draftVis = "PRIVATE"; view = "new" }
+        Text { text: "+"; fontSize: 30; color: background; align: center }
+      }
+    }
+  }
+}
